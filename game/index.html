@@ -1,0 +1,670 @@
+<!doctype html>
+<html lang="id">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Kampung Cup Final — Hijau FC vs Merah FC</title>
+<style>
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; }
+  #game { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; }
+  #status { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  #selftest { position: absolute; left: 8px; top: 8px; color: #fff; font: 12px monospace; white-space: pre; display: none; }
+</style>
+</head>
+<body>
+<canvas id="game" width="960" height="600" aria-label="Kampung Cup Final: pertandingan sepak bola 5 lawan 5, Hijau FC melawan Merah FC"></canvas>
+<p id="status" role="status" aria-live="polite"></p>
+<pre id="selftest"></pre>
+<script>
+'use strict';
+/* Kampung Cup Final — pertandingan sepak bola 5v5 di lapangan kampung.
+   Semua aset digambar dengan canvas, tanpa file luar dan tanpa jaringan.
+   Kontrol: WASD / panah = gerak, Spasi = tembak/umpan, klik mouse = tembak
+   ke arah klik, P = jeda, R = ulang, Enter = mulai, M = suara. */
+
+const W = 960, H = 600;
+const PITCH = { x: 56, y: 76, w: 848, h: 448 };       // area lapangan
+const GOAL = { half: 70, depth: 26 };                 // mulut gawang
+const MATCH_SECONDS = 120;
+const BALL_R = 9, PLAYER_R = 13;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const statusEl = document.getElementById('status');
+
+const params = new URLSearchParams(location.search);
+const seedParam = Number(params.get('seed') || '1') || 1;
+
+/* RNG deterministik (mulberry32) agar adegan screenshot stabil. */
+function mulberry32(a) {
+  return function () {
+    a |= 0; a = (a + 0x6D2B79F5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+const rng = mulberry32(seedParam);
+
+/* ---- audio kecil (WebAudio, tanpa file) ---- */
+let audioCtx = null, muted = false;
+function beep(freq, dur, type, vol) {
+  if (muted) return;
+  try {
+    audioCtx = audioCtx || new (window.AudioContext || window.webkitAudioContext)();
+    const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(vol || 0.08, audioCtx.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, audioCtx.currentTime + dur);
+    o.connect(g); g.connect(audioCtx.destination);
+    o.start(); o.stop(audioCtx.currentTime + dur);
+  } catch (e) { /* suara bukan syarat main */ }
+}
+function whistle() { beep(2200, 0.12, 'square', 0.05); setTimeout(() => beep(2200, 0.25, 'square', 0.05), 140); }
+function goalSound() { [523, 659, 784].forEach((f, i) => setTimeout(() => beep(f, 0.18, 'triangle', 0.09), i * 110)); }
+function kickSound() { beep(160, 0.07, 'sine', 0.10); }
+
+/* ---- tim & formasi ---- */
+const TEAMS = {
+  green: { key: 'green', name: 'HIJAU', short: 'HIJ', color: '#22c55e', dark: '#166534', attack: 1 },
+  red:   { key: 'red',   name: 'MERAH', short: 'MRH', color: '#ef4444', dark: '#991b1b', attack: -1 },
+};
+const FORMATION = [ // [fx, fy] relatif terhadap lapangan, dari sisi kiri
+  { role: 'GK', fx: 0.05, fy: 0.50 },
+  { role: 'DF', fx: 0.27, fy: 0.26 },
+  { role: 'DF', fx: 0.27, fy: 0.74 },
+  { role: 'FW', fx: 0.50, fy: 0.30 },
+  { role: 'FW', fx: 0.50, fy: 0.70 },
+];
+
+function makePlayers(teamKey) {
+  const t = TEAMS[teamKey];
+  return FORMATION.map((f, i) => {
+    const fx = t.attack === 1 ? f.fx : 1 - f.fx;
+    return {
+      team: teamKey, role: f.role, num: i + 1,
+      x: PITCH.x + fx * PITCH.w, y: PITCH.y + f.fy * PITCH.h,
+      hx: PITCH.x + fx * PITCH.w, hy: PITCH.y + f.fy * PITCH.h,
+      vx: 0, vy: 0, speed: f.role === 'GK' ? 235 : 250,
+      face: t.attack, contact: 0, tackleCd: 0,
+    };
+  });
+}
+
+function createState() {
+  return {
+    phase: 'title',           // title | playing | goal | fulltime
+    paused: false,
+    score: { green: 0, red: 0 },
+    clock: MATCH_SECONDS,
+    goalTimer: 0, goalScorer: null,
+    players: [...makePlayers('green'), ...makePlayers('red')],
+    ball: { x: W / 2, y: H / 2, vx: 0, vy: 0, owner: null },
+    controlled: 3,            // indeks pemain hijau yang dikendalikan
+    message: '',
+    shot: params.get('shot') || '',
+  };
+}
+let S = createState();
+
+function teamPlayers(key) { return S.players.filter(p => p.team === key); }
+function goalLineX(side) { return side === 'left' ? PITCH.x : PITCH.x + PITCH.w; }
+function goalMouth() { return { top: H / 2 - GOAL.half, bottom: H / 2 + GOAL.half }; }
+
+function resetKickoff(concededTeam) {
+  S.players = [...makePlayers('green'), ...makePlayers('red')];
+  S.ball = { x: W / 2, y: H / 2, vx: 0, vy: 0, owner: null };
+  const kickTeam = concededTeam || 'green';
+  const fw = teamPlayers(kickTeam).find(p => p.role === 'FW');
+  S.ball.owner = fw;
+  S.ball.x = fw.x + 16 * TEAMS[kickTeam].attack * -1;
+  S.ball.y = fw.y;
+  S.controlled = 3;
+}
+
+function fmtClock(s) {
+  const t = Math.max(0, Math.ceil(s));
+  return String(Math.floor(t / 60)).padStart(2, '0') + ':' + String(t % 60).padStart(2, '0');
+}
+
+/* ---- input ---- */
+const keys = {};
+let mouse = { x: W / 2, y: H / 2, clicked: false };
+addEventListener('keydown', (e) => {
+  if (['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', ' '].includes(e.key)) e.preventDefault();
+  keys[e.key.toLowerCase()] = true;
+  if (e.key === 'Enter' && S.phase === 'title') startMatch();
+  if (e.key === 'r' || e.key === 'R') { if (S.phase === 'fulltime' || S.phase === 'title') startMatch(); }
+  if (e.key === 'p' || e.key === 'P') { if (S.phase === 'playing') S.paused = !S.paused; }
+  if (e.key === 'm' || e.key === 'M') muted = !muted;
+  if (e.key === ' ') { if (S.phase === 'playing' && !S.paused) doKick(); }
+});
+addEventListener('keyup', (e) => { keys[e.key.toLowerCase()] = false; });
+canvas.addEventListener('mousemove', (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+});
+canvas.addEventListener('mousedown', (e) => {
+  const r = canvas.getBoundingClientRect();
+  mouse.x = (e.clientX - r.left) * (W / r.width);
+  mouse.y = (e.clientY - r.top) * (H / r.height);
+  if (S.phase === 'title') { startMatch(); return; }
+  if (S.phase === 'playing' && !S.paused) doKick(mouse.x, mouse.y);
+});
+
+function startMatch() {
+  S = createState();
+  S.phase = 'playing';
+  resetKickoff('green');
+  whistle();
+  statusEl.textContent = 'Pertandingan dimulai. Hijau FC melawan Merah FC.';
+}
+
+function nearestGreenToBall() {
+  let best = 3, bd = Infinity;
+  teamPlayers('green').forEach((p) => {
+    if (p.role === 'GK') return;
+    const d = (p.x - S.ball.x) ** 2 + (p.y - S.ball.y) ** 2;
+    if (d < bd) { bd = d; best = S.players.indexOf(p); }
+  });
+  return best;
+}
+
+function doKick(tx, ty) {
+  const me = S.players[S.controlled];
+  if (!me || S.ball.owner !== me) {
+    // lunge: berlari merebut bola bila dekat
+    me.vx += (S.ball.x - me.x) * 2; me.vy += (S.ball.y - me.y) * 2;
+    return;
+  }
+  const t = TEAMS.green;
+  let ax, ay, power;
+  if (tx !== undefined) { ax = tx; ay = ty; power = 640; }
+  else if (me.x > W / 2) { // di daerah serang: tembak ke gawang
+    const m = goalMouth();
+    ax = goalLineX('right'); ay = m.top + rng() * (m.bottom - m.top); power = 660;
+  } else { // umpan ke rekan paling depan
+    const mates = teamPlayers('green').filter(p => p !== me && p.role !== 'GK')
+      .sort((a, b) => b.x - a.x);
+    const target = mates[0] || me;
+    ax = target.x; ay = target.y; power = 430;
+  }
+  const dx = ax - S.ball.x, dy = ay - S.ball.y, d = Math.hypot(dx, dy) || 1;
+  S.ball.vx = (dx / d) * power; S.ball.vy = (dy / d) * power;
+  S.ball.owner = null;
+  kickSound();
+}
+
+/* ---- AI ---- */
+function aiMove(p, tx, ty, dt, speedMul) {
+  const dx = tx - p.x, dy = ty - p.y, d = Math.hypot(dx, dy);
+  if (d < 4) return;
+  const sp = p.speed * (speedMul || 1);
+  p.vx += ((dx / d) * sp - p.vx) * Math.min(1, dt * 8);
+  p.vy += ((dy / d) * sp - p.vy) * Math.min(1, dt * 8);
+}
+function aiShoot(p) {
+  const m = goalMouth();
+  const gx = goalLineX('left');
+  const gy = m.top + 20 + rng() * (m.bottom - m.top - 40);
+  const dx = gx - S.ball.x, dy = gy - S.ball.y, d = Math.hypot(dx, dy) || 1;
+  S.ball.vx = (dx / d) * 640; S.ball.vy = (dy / d) * 640;
+  S.ball.owner = null;
+  kickSound();
+}
+function stepAI(dt) {
+  const ball = S.ball;
+  const reds = teamPlayers('red');
+  // penjaga gawang kedua tim
+  for (const key of ['green', 'red']) {
+    const gk = teamPlayers(key).find(p => p.role === 'GK');
+    const gx = goalLineX(key === 'green' ? 'left' : 'right') + (key === 'green' ? 14 : -14);
+    const gy = Math.max(goalMouth().top + 10, Math.min(goalMouth().bottom - 10, ball.y));
+    const near = Math.hypot(ball.x - gk.x, ball.y - gk.y) < 110;
+    if (near && ball.owner !== gk) aiMove(gk, ball.x, ball.y, dt, 1.05);
+    else aiMove(gk, gx, gy, dt, 0.9);
+    gk.x = Math.max(PITCH.x - 10, Math.min(PITCH.x + PITCH.w + 10, gk.x));
+  }
+  // pemain merah
+  const carrier = ball.owner;
+  let chaser = null, cd = Infinity;
+  reds.forEach((p) => {
+    if (p.role === 'GK') return;
+    const d = (p.x - ball.x) ** 2 + (p.y - ball.y) ** 2;
+    if (d < cd) { cd = d; chaser = p; }
+  });
+  reds.forEach((p) => {
+    if (p.role === 'GK') return;
+    if (carrier === p) { // bawa bola ke gawang hijau, tembak bila dekat
+      const gx = goalLineX('left'), gy = H / 2;
+      aiMove(p, gx + 60, gy + (p.y - H / 2) * 0.4, dt, 0.85);
+      if (p.x < PITCH.x + 260) aiShoot(p);
+    } else if (p === chaser) {
+      aiMove(p, ball.x, ball.y, dt, 1.0);
+    } else { // jaga posisi, geser mengikuti bola
+      const shift = (ball.x - W / 2) * 0.18;
+      aiMove(p, p.hx + shift, p.hy + (ball.y - H / 2) * 0.12, dt, 0.75);
+    }
+  });
+  // rekan hijau (tanpa bola) kembali ke posisi
+  teamPlayers('green').forEach((p, i) => {
+    if (p.role === 'GK' || S.players.indexOf(p) === S.controlled) return;
+    const shift = (ball.x - W / 2) * 0.15;
+    aiMove(p, p.hx + shift, p.hy + (ball.y - H / 2) * 0.1, dt, 0.7);
+  });
+}
+
+/* ---- fisika & aturan ---- */
+function stepBall(dt) {
+  const b = S.ball;
+  if (b.owner) {
+    const o = b.owner;
+    b.x = o.x + o.face * 16;
+    b.y = o.y + 6;
+    b.vx = o.vx; b.vy = o.vy;
+    return;
+  }
+  b.x += b.vx * dt; b.y += b.vy * dt;
+  const damp = Math.pow(0.4, dt);
+  b.vx *= damp; b.vy *= damp;
+  if (Math.hypot(b.vx, b.vy) < 6) { b.vx = 0; b.vy = 0; }
+  const m = goalMouth();
+  // gol? bola melewati garis gawang di dalam mulut
+  if (b.x < goalLineX('left') - 2 && b.y > m.top && b.y < m.bottom) return onGoal('red');
+  if (b.x > goalLineX('right') + 2 && b.y > m.top && b.y < m.bottom) return onGoal('green');
+  // pantul dinding (di luar mulut gawang)
+  if (b.y < PITCH.y + BALL_R) { b.y = PITCH.y + BALL_R; b.vy = Math.abs(b.vy) * 0.6; }
+  if (b.y > PITCH.y + PITCH.h - BALL_R) { b.y = PITCH.y + PITCH.h - BALL_R; b.vy = -Math.abs(b.vy) * 0.6; }
+  if (b.x < PITCH.x + BALL_R) { b.x = PITCH.x + BALL_R; b.vx = Math.abs(b.vx) * 0.6; }
+  if (b.x > PITCH.x + PITCH.w - BALL_R) { b.x = PITCH.x + PITCH.w - BALL_R; b.vx = -Math.abs(b.vx) * 0.6; }
+}
+function onGoal(teamKey) {
+  S.score[teamKey]++;
+  S.goalScorer = teamKey;
+  S.phase = 'goal';
+  S.goalTimer = 2.6;
+  S.ball.vx = 0; S.ball.vy = 0;
+  goalSound();
+  statusEl.textContent = 'Gol! ' + TEAMS[teamKey].name + ' FC mencetak gol. Skor ' +
+    S.score.green + '-' + S.score.red + '.';
+}
+function stepSteals(dt) {
+  const b = S.ball;
+  if (!b.owner) return;
+  for (const p of S.players) {
+    if (p === b.owner) continue;
+    p.tackleCd = Math.max(0, p.tackleCd - dt);
+    const d = Math.hypot(p.x - b.x, p.y - b.y);
+    if (d < 17) {
+      p.contact += dt;
+      if (p.contact > 0.35 && p.tackleCd <= 0) {
+        b.owner = p; p.contact = 0; p.tackleCd = 1.2;
+        if (p.team === 'green') S.controlled = S.players.indexOf(p);
+        for (const q of S.players) if (q !== p) q.contact = 0;
+        return; // satu perebutan per langkah: lawan tidak langsung merebut balik
+      }
+    } else p.contact = 0;
+  }
+}
+function stepPlayers(dt) {
+  // pemain yang dikendalikan
+  const me = S.players[S.controlled];
+  if (me && S.phase === 'playing') {
+    let ix = 0, iy = 0;
+    if (keys['arrowup'] || keys['w']) iy -= 1;
+    if (keys['arrowdown'] || keys['s']) iy += 1;
+    if (keys['arrowleft'] || keys['a']) ix -= 1;
+    if (keys['arrowright'] || keys['d']) ix += 1;
+    if (ix || iy) {
+      const d = Math.hypot(ix, iy);
+      const sp = me.speed * (S.ball.owner === me ? 0.85 : 1);
+      me.vx += ((ix / d) * sp - me.vx) * Math.min(1, dt * 10);
+      me.vy += ((iy / d) * sp - me.vy) * Math.min(1, dt * 10);
+      me.face = ix !== 0 ? Math.sign(ix) : me.face;
+    } else {
+      me.vx *= Math.pow(0.02, dt); me.vy *= Math.pow(0.02, dt);
+    }
+  }
+  for (const p of S.players) {
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    p.vx *= Math.pow(0.05, dt); p.vy *= Math.pow(0.05, dt);
+    p.x = Math.max(PITCH.x - 24, Math.min(PITCH.x + PITCH.w + 24, p.x));
+    p.y = Math.max(PITCH.y + 8, Math.min(PITCH.y + PITCH.h - 8, p.y));
+  }
+  // rebut bola lepas: pemain terdekat yang menyentuh bola menguasainya
+  if (!S.ball.owner) {
+    for (const p of S.players) {
+      if (Math.hypot(p.x - S.ball.x, p.y - S.ball.y) < 20 && Math.hypot(S.ball.vx, S.ball.vy) < 330) {
+        S.ball.owner = p;
+        if (p.team === 'green') S.controlled = S.players.indexOf(p);
+        break;
+      }
+    }
+  }
+  // ganti kendali ke pemain hijau terdekat bila bola lepas
+  if (!S.ball.owner || S.ball.owner.team === 'red') {
+    const n = nearestGreenToBall();
+    if (n !== S.controlled && (!S.ball.owner || Math.hypot(S.players[n].x - S.ball.x, S.players[n].y - S.ball.y) < 130)) {
+      S.controlled = n;
+    }
+  }
+}
+
+function step(dt) {
+  if (S.phase === 'goal') {
+    S.goalTimer -= dt;
+    if (S.goalTimer <= 0) {
+      if (S.clock <= 0) { S.phase = 'fulltime'; whistle(); }
+      else { S.phase = 'playing'; resetKickoff(S.goalScorer === 'green' ? 'red' : 'green'); }
+    }
+    return;
+  }
+  if (S.phase !== 'playing' || S.paused) return;
+  S.clock -= dt;
+  if (S.clock <= 0) {
+    S.clock = 0;
+    if (!S.ball.owner) { S.phase = 'fulltime'; whistle(); statusEl.textContent = 'Pertandingan selesai.'; }
+    else { S.phase = 'fulltime'; whistle(); statusEl.textContent = 'Pertandingan selesai.'; }
+    return;
+  }
+  stepAI(dt);
+  stepPlayers(dt);
+  stepSteals(dt);
+  stepBall(dt);
+}
+
+/* ---- gambar ---- */
+const crowd = [];
+{
+  const cr = mulberry32(7);
+  for (let i = 0; i < 260; i++) {
+    crowd.push({
+      x: cr() * W, y: cr() < 0.5 ? 8 + cr() * 44 : H - 58 + cr() * 26,
+      c: ['#f87171', '#fbbf24', '#60a5fa', '#f472b6', '#e5e7eb', '#34d399'][Math.floor(cr() * 6)],
+    });
+  }
+}
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function drawPitch() {
+  // tribun + penonton
+  ctx.fillStyle = '#0f172a'; ctx.fillRect(0, 0, W, H);
+  for (const d of crowd) { ctx.fillStyle = d.c; ctx.fillRect(d.x, d.y, 4, 4); }
+  // lampu sorot
+  const glow = ctx.createRadialGradient(W / 2, 0, 10, W / 2, 0, 420);
+  glow.addColorStop(0, 'rgba(254,240,138,0.20)'); glow.addColorStop(1, 'rgba(254,240,138,0)');
+  ctx.fillStyle = glow; ctx.fillRect(0, 0, W, H);
+  // rumput garis-garis
+  for (let i = 0; i < 8; i++) {
+    ctx.fillStyle = i % 2 ? '#1d9e4b' : '#22b357';
+    ctx.fillRect(PITCH.x + (i * PITCH.w) / 8, PITCH.y, PITCH.w / 8 + 1, PITCH.h);
+  }
+  // garis lapangan
+  ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 3;
+  ctx.strokeRect(PITCH.x, PITCH.y, PITCH.w, PITCH.h);
+  ctx.beginPath(); ctx.moveTo(W / 2, PITCH.y); ctx.lineTo(W / 2, PITCH.y + PITCH.h); ctx.stroke();
+  ctx.beginPath(); ctx.arc(W / 2, H / 2, 62, 0, Math.PI * 2); ctx.stroke();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(W / 2, H / 2, 4, 0, Math.PI * 2); ctx.fill();
+  // kotak penalti
+  ctx.strokeRect(PITCH.x, H / 2 - 110, 118, 220);
+  ctx.strokeRect(PITCH.x + PITCH.w - 118, H / 2 - 110, 118, 220);
+  ctx.strokeRect(PITCH.x, H / 2 - 62, 52, 124);
+  ctx.strokeRect(PITCH.x + PITCH.w - 52, H / 2 - 62, 52, 124);
+  // gawang + jaring
+  const m = goalMouth();
+  for (const side of ['left', 'right']) {
+    const gx = side === 'left' ? PITCH.x : PITCH.x + PITCH.w;
+    const dir = side === 'left' ? -1 : 1;
+    ctx.fillStyle = 'rgba(255,255,255,0.35)';
+    ctx.fillRect(gx + (dir < 0 ? -GOAL.depth : 0), m.top, GOAL.depth, m.bottom - m.top);
+    ctx.strokeStyle = '#fff'; ctx.lineWidth = 4;
+    ctx.strokeRect(gx + (dir < 0 ? -GOAL.depth : 0), m.top, GOAL.depth, m.bottom - m.top);
+    ctx.strokeStyle = 'rgba(255,255,255,0.45)'; ctx.lineWidth = 1;
+    for (let y = m.top + 12; y < m.bottom; y += 12) {
+      ctx.beginPath(); ctx.moveTo(gx + (dir < 0 ? -GOAL.depth : 0), y); ctx.lineTo(gx + (dir < 0 ? 0 : GOAL.depth), y); ctx.stroke();
+    }
+  }
+}
+function drawPlayers() {
+  for (const p of S.players) {
+    const t = TEAMS[p.team];
+    // bayangan
+    ctx.fillStyle = 'rgba(0,0,0,0.30)';
+    ctx.beginPath(); ctx.ellipse(p.x + 2, p.y + PLAYER_R - 2, PLAYER_R, 5, 0, 0, Math.PI * 2); ctx.fill();
+    // badan
+    ctx.fillStyle = t.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R, 0, Math.PI * 2); ctx.fill();
+    ctx.lineWidth = 3; ctx.strokeStyle = t.dark; ctx.stroke();
+    // nomor
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 12px sans-serif';
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillText(String(p.num), p.x, p.y + 0.5);
+    // arah hadap
+    ctx.strokeStyle = 'rgba(255,255,255,0.9)'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(p.x, p.y); ctx.lineTo(p.x + p.face * (PLAYER_R + 5), p.y); ctx.stroke();
+    // penanda pemain yang dikendalikan
+    if (S.players.indexOf(p) === S.controlled && p.team === 'green' && S.phase === 'playing') {
+      ctx.strokeStyle = '#facc15'; ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(p.x, p.y, PLAYER_R + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.fillStyle = '#facc15';
+      ctx.beginPath(); ctx.moveTo(p.x, p.y - PLAYER_R - 14);
+      ctx.lineTo(p.x - 6, p.y - PLAYER_R - 22); ctx.lineTo(p.x + 6, p.y - PLAYER_R - 22);
+      ctx.closePath(); ctx.fill();
+    }
+  }
+}
+function drawBall() {
+  const b = S.ball;
+  ctx.fillStyle = 'rgba(0,0,0,0.35)';
+  ctx.beginPath(); ctx.ellipse(b.x + 3, b.y + BALL_R - 1, BALL_R, 4, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(b.x, b.y, BALL_R, 0, Math.PI * 2); ctx.fill();
+  ctx.lineWidth = 1.5; ctx.strokeStyle = '#334155'; ctx.stroke();
+  ctx.fillStyle = '#1e293b';
+  ctx.beginPath(); ctx.arc(b.x, b.y, 3.5, 0, Math.PI * 2); ctx.fill();
+}
+function drawScoreboard() {
+  ctx.fillStyle = 'rgba(2,6,23,0.92)';
+  rr(W / 2 - 250, 10, 500, 52, 10); ctx.fill();
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#facc15'; ctx.font = 'bold 11px sans-serif';
+  ctx.fillText('KAMPUNG CUP  •  FINAL', W / 2, 22);
+  ctx.font = 'bold 24px sans-serif';
+  ctx.fillStyle = '#4ade80'; ctx.textAlign = 'right';
+  ctx.fillText('HIJAU', W / 2 - 78, 45);
+  ctx.fillStyle = '#fff'; ctx.textAlign = 'center';
+  ctx.fillText(S.score.green + '  –  ' + S.score.red, W / 2, 45);
+  ctx.fillStyle = '#f87171'; ctx.textAlign = 'left';
+  ctx.fillText('MERAH', W / 2 + 78, 45);
+  ctx.fillStyle = '#e2e8f0'; ctx.font = 'bold 20px monospace'; ctx.textAlign = 'right';
+  ctx.fillText(fmtClock(S.clock), W / 2 + 238, 45);
+  ctx.font = '11px sans-serif'; ctx.fillStyle = '#94a3b8'; ctx.textAlign = 'left';
+  ctx.fillText('WASD gerak • Spasi tembak/umpan • Klik tembak • P jeda', 12, H - 18);
+  ctx.textAlign = 'right';
+  ctx.fillText(S.ball.owner && S.ball.owner.team === 'green' ? 'Bola: Hijau FC' : S.ball.owner ? 'Bola: Merah FC' : 'Bola lepas', W - 12, H - 18);
+}
+function overlay(title, lines, hint) {
+  ctx.fillStyle = 'rgba(2,6,23,0.72)'; ctx.fillRect(0, 0, W, H);
+  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.fillStyle = '#facc15'; ctx.font = 'bold 44px sans-serif';
+  ctx.fillText(title, W / 2, H / 2 - 90);
+  ctx.fillStyle = '#fff'; ctx.font = '20px sans-serif';
+  lines.forEach((ln, i) => ctx.fillText(ln, W / 2, H / 2 - 30 + i * 30));
+  ctx.fillStyle = '#facc15'; ctx.font = 'bold 16px sans-serif';
+  ctx.fillText(hint, W / 2, H / 2 + 70);
+}
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  drawPitch();
+  drawPlayers();
+  drawBall();
+  drawScoreboard();
+  if (S.phase === 'title') {
+    overlay('KAMPUNG CUP FINAL', [
+      'Hijau FC  vs  Merah FC  —  5 lawan 5, 2 menit',
+      'Kendalikan pemain berlingkar kuning. Rebut bola,',
+      'umpan ke depan, dan tembak ke gawang Merah di kanan.',
+    ], 'Tekan ENTER atau klik untuk mulai');
+  } else if (S.phase === 'goal') {
+    const t = TEAMS[S.goalScorer];
+    ctx.fillStyle = 'rgba(2,6,23,0.45)'; ctx.fillRect(0, H / 2 - 70, W, 140);
+    ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#facc15'; ctx.font = 'bold 56px sans-serif';
+    ctx.fillText('GOOOL!', W / 2, H / 2 - 18);
+    ctx.fillStyle = '#fff'; ctx.font = 'bold 24px sans-serif';
+    ctx.fillText(t.name + ' FC  •  ' + S.score.green + ' – ' + S.score.red, W / 2, H / 2 + 32);
+  } else if (S.phase === 'fulltime') {
+    const win = S.score.green > S.score.red ? 'HIJAU FC JUARA KAMPUNG!' :
+      S.score.green < S.score.red ? 'MERAH FC JUARA KAMPUNG!' : 'IMBANG — JUARA BERSAMA!';
+    overlay('PELUIT PANJANG', [
+      'Skor akhir:  Hijau ' + S.score.green + ' – ' + S.score.red + ' Merah',
+      win,
+    ], 'Tekan R untuk main lagi');
+  } else if (S.paused) {
+    overlay('JEDA', ['Pertandingan dijeda sebentar.', 'Minum dulu, lalu lanjut.'], 'Tekan P untuk lanjut');
+  }
+}
+
+/* ---- adegan screenshot (?shot=) ---- */
+function applyShot() {
+  const shot = S.shot;
+  if (!shot) return;
+  startMatch();
+  if (shot === 'start') {
+    S = createState(); S.shot = 'start'; S.phase = 'title';
+    resetKickoff('green');
+  } else if (shot === 'play') {
+    S.score = { green: 1, red: 0 }; S.clock = 72;
+    const g = teamPlayers('green'), r = teamPlayers('red');
+    g[3].x = W / 2 - 40; g[3].y = H / 2 + 30; g[4].x = W / 2 + 90; g[4].y = H / 2 - 70;
+    r[3].x = W / 2 + 30; r[3].y = H / 2 + 90; r[4].x = W / 2 + 150; r[4].y = H / 2 - 40;
+    r[1].x = W / 2 + 200; r[1].y = H / 2 + 110;
+    S.ball.owner = g[3]; S.ball.x = g[3].x + 16; S.ball.y = g[3].y + 6;
+    S.controlled = S.players.indexOf(g[3]);
+  } else if (shot === 'attack') {
+    S.score = { green: 1, red: 1 }; S.clock = 34;
+    const g = teamPlayers('green'), r = teamPlayers('red');
+    g[3].x = PITCH.x + PITCH.w - 190; g[3].y = H / 2 - 20;
+    g[4].x = PITCH.x + PITCH.w - 260; g[4].y = H / 2 + 80;
+    r[0].x = PITCH.x + PITCH.w - 30; r[0].y = H / 2 + 10;
+    r[1].x = PITCH.x + PITCH.w - 120; r[1].y = H / 2 - 60;
+    S.ball.owner = null;
+    S.ball.x = PITCH.x + PITCH.w - 120; S.ball.y = H / 2 - 8;
+    S.ball.vx = 620; S.ball.vy = -40;
+    S.controlled = S.players.indexOf(g[3]);
+  } else if (shot === 'end') {
+    S.score = { green: 2, red: 1 }; S.clock = 0; S.phase = 'fulltime';
+    S.ball.x = W / 2 + 120; S.ball.y = H / 2 + 60;
+  }
+}
+
+/* ---- self-test (?selftest=1) ---- */
+function runSelfTests() {
+  const out = [];
+  const t = (name, fn) => { try { out.push({ name, pass: !!fn() }); } catch (e) { out.push({ name, pass: false, err: String(e) }); } };
+  t('friction slows ball', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.ball.vx = 300; S.ball.vy = 0;
+    const before = Math.hypot(S.ball.vx, S.ball.vy);
+    stepBall(0.5);
+    return Math.hypot(S.ball.vx, S.ball.vy) < before;
+  });
+  t('goal left in mouth scores red', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.ball.x = PITCH.x + 4; S.ball.y = H / 2; S.ball.vx = -300; S.ball.vy = 0;
+    stepBall(0.05);
+    return S.phase === 'goal' && S.score.red === 1;
+  });
+  t('goal left outside mouth bounces', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.ball.x = PITCH.x + 4; S.ball.y = PITCH.y + 10; S.ball.vx = -300; S.ball.vy = 0;
+    stepBall(0.05);
+    return S.phase === 'playing' && S.score.red === 0 && S.ball.vx > 0;
+  });
+  t('goal right in mouth scores green', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.ball.x = PITCH.x + PITCH.w - 4; S.ball.y = H / 2; S.ball.vx = 300; S.ball.vy = 0;
+    stepBall(0.05);
+    return S.phase === 'goal' && S.score.green === 1;
+  });
+  t('kickoff centers ball', () => {
+    S = createState(); S.phase = 'playing';
+    S.ball.x = 100; S.ball.y = 100; resetKickoff('red');
+    return Math.abs(S.ball.x - W / 2) < 40 && S.ball.owner !== null;
+  });
+  t('clock ends match at zero', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.clock = 0.05; step(0.1);
+    return S.phase === 'fulltime' && S.clock === 0;
+  });
+  t('shoot gives ball velocity', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    const me = S.players[S.controlled];
+    S.ball.owner = me; me.x = W / 2 + 100; me.y = H / 2;
+    S.ball.x = me.x + 16; S.ball.y = me.y + 6;
+    doKick();
+    return S.ball.owner === null && Math.hypot(S.ball.vx, S.ball.vy) > 400;
+  });
+  t('nearest green switch picks closest', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    S.ball.owner = null; S.ball.x = 200; S.ball.y = 150; S.ball.vx = 0; S.ball.vy = 0;
+    const g = teamPlayers('green');
+    g[4].x = 205; g[4].y = 155;
+    stepPlayers(0.01);
+    return S.players[S.controlled] === g[4];
+  });
+  t('pass targets a teammate', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    const me = S.players[S.controlled];
+    S.ball.owner = me; me.x = 300; me.y = H / 2;
+    S.ball.x = me.x + 16; S.ball.y = me.y + 6;
+    doKick();
+    return S.ball.vx > 0; // umpan ke depan (daerah sendiri)
+  });
+  t('steal transfers possession', () => {
+    S = createState(); S.phase = 'playing'; resetKickoff('green');
+    const red = teamPlayers('red')[3];
+    S.ball.owner = red;
+    red.x = 700; red.y = 500; // pemilik lama menjauh: hanya penantang yang menyentuh bola
+    const me = S.players[S.controlled];
+    me.x = S.ball.x; me.y = S.ball.y;
+    for (let i = 0; i < 30; i++) stepSteals(0.05);
+    return S.ball.owner === me;
+  });
+  const passed = out.filter(r => r.pass).length;
+  const el = document.getElementById('selftest');
+  el.style.display = 'block';
+  el.textContent = 'SELFTEST ' + passed + '/' + out.length + '\n' +
+    out.map(r => (r.pass ? 'PASS ' : 'FAIL ') + r.name + (r.err ? ' :: ' + r.err : '')).join('\n');
+  document.title = 'SELFTEST ' + passed + '/' + out.length;
+  return passed;
+}
+
+/* ---- loop utama ---- */
+let last = performance.now();
+function loop(now) {
+  const dt = Math.min(0.033, (now - last) / 1000 || 0.016);
+  last = now;
+  step(dt);
+  draw();
+  requestAnimationFrame(loop);
+}
+applyShot();
+if (params.get('selftest') === '1') {
+  runSelfTests();
+  draw();
+} else {
+  requestAnimationFrame(loop);
+}
+</script>
+</body>
+</html>
